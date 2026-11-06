@@ -11,8 +11,65 @@ FIELDS = {
  'tip_height': ('Tip height', 'um', 'range', ['tip height']),
  'tip_radius': ('Tip radius', 'nm', 'range', ['tip radius', 'radius of curvature'])}
 NUM = r'(\d+(?:\.\d+)?)'
+
 def blank():
- return {'schema_version':2, 'app_version':'1.1', 'premounted_afm_specific':None, 'manufacturer':'', 'lab':'', 'storage_compartment':'', 'position_row':'', 'position_column':None, 'tip_array_rows':None, 'tip_array_columns':None, 'number_of_tips':None, 'tip_geometry':'sharp', 'tip_material_detail':'', 'particle_diameter_um':None, 'particle_tolerance_percent':None, 'particle_source':'missing', 'warnings':[], 'geometry':'cantilever', 'cantilever_material':'Si', 'tip_material':'Si', 'tip_coating':'', 'detector_coating':'', 'type':'', 'serial':'', 'measurements':{k:{'unit':u, 'kind':kind, 'first':None, 'second':None, 'source':'missing', 'evidence':''} for k,(_,u,kind,_) in FIELDS.items()}, 'defaults':['geometry','cantilever_material','tip_material','tip_geometry'], 'ocr_text':'', 'reviewed':False}
+ return {
+  'schema_version': 2,
+  'app_version': '1.1',
+
+  # AFM_TIP_BOX
+  'responsible_person': '',
+  'premounted_afm_specific': None,
+
+  'manufacturer': '',
+  'type': '',
+  'serial': '',
+
+  'tip_class': '',
+
+  'lab': '',
+  'storage_compartment': '',
+  'number_of_tips': None,
+
+  'geometry': 'cantilever',
+  'tip_geometry': 'sharp',
+
+  'cantilever_material': 'Si',
+  'tip_material': 'Si',
+  'tip_material_detail': '',
+
+  'tip_coating': '',
+  'detector_coating': '',
+
+  'particle_diameter_um': None,
+  'particle_tolerance_percent': None,
+  'particle_source': 'missing',
+
+  'measurements': {
+   k: {
+    'unit': u,
+    'kind': kind,
+    'first': None,
+    'second': None,
+    'source': 'missing',
+    'evidence': ''
+   }
+   for k, (_, u, kind, _) in FIELDS.items()
+  },
+
+  # parser intern
+  'warnings': [],
+  'defaults': [
+   'geometry',
+   'cantilever_material',
+   'tip_material',
+   'tip_geometry'
+  ],
+
+  'ocr_text': '',
+  'reviewed': False
+ }
+
 def parse(text):
  d=blank(); d['ocr_text']=text
  s=text.lower().replace(',', '.').replace('μ','u').replace('µ','u').replace('−','-').replace('–','-').replace('—','-')
@@ -182,29 +239,68 @@ def recognize(image,auto=True,progress=None):
  data['warnings']=list(dict.fromkeys(data['warnings']))
  return data
 
+
 def validate(d):
- for key in ('position_column','tip_array_rows','tip_array_columns'):
-  value=d.get(key)
-  if value is not None and (isinstance(value,bool) or not isinstance(value,int) or value<1):raise ValueError(key+': enter a positive integer.')
- row=d.get('position_row','')
- if row and not re.fullmatch(r'[A-Za-z]+',row):raise ValueError('Position row: use letters only.')
- a,b=d.get('tip_array_rows'),d.get('tip_array_columns')
- if (a is None)!=(b is None):raise ValueError('Tip array: enter both rows and columns or leave both blank.')
- d['number_of_tips']=a*b if a is not None and b is not None else None
- if d.get('premounted_afm_specific') not in (None,True,False):raise ValueError('Premounted / AFM-specific: choose Yes or No.')
+ if d.get('premounted_afm_specific') not in (None, True, False):
+  raise ValueError(
+   'Premounted / AFM-specific: choose Yes or No.'
+  )
+
  import math
- for key in ('particle_diameter_um','particle_tolerance_percent'):
-  v=d.get(key)
-  if v is not None and (not math.isfinite(v) or v<0):raise ValueError(key+': enter a finite, non-negative number.')
- if d.get('particle_diameter_um') is not None and d['particle_diameter_um']==0:raise ValueError('Particle diameter must be positive.')
- if d.get('particle_tolerance_percent') is not None and d['particle_tolerance_percent']>100:raise ValueError('Particle tolerance must be at most 100%.')
- for key,m in d['measurements'].items():
-  a,b=m['first'],m['second']
-  if (a is None)!=(b is None):raise ValueError(f'{key}: enter both values or leave both blank.')
+
+ for key in (
+   'particle_diameter_um',
+   'particle_tolerance_percent'
+ ):
+  v = d.get(key)
+
+  if (
+          v is not None
+          and (not math.isfinite(v) or v < 0)
+  ):
+   raise ValueError(
+    key + ': enter a finite, non-negative number.'
+   )
+
+ if (
+         d.get('particle_diameter_um') is not None
+         and d['particle_diameter_um'] == 0
+ ):
+  raise ValueError(
+   'Particle diameter must be positive.'
+  )
+
+ if (
+         d.get('particle_tolerance_percent') is not None
+         and d['particle_tolerance_percent'] > 100
+ ):
+  raise ValueError(
+   'Particle tolerance must be at most 100%.'
+  )
+
+ for key, m in d['measurements'].items():
+
+  a, b = m['first'], m['second']
+
+  if (a is None) != (b is None):
+   raise ValueError(
+    f'{key}: enter both values or leave both blank.'
+   )
+
   if a is not None:
-   import math
-   if not all(math.isfinite(x) and x>=0 for x in (a,b)):raise ValueError(f'{key}: use finite, non-negative numbers.')
-   if m['kind']=='range' and a>b:raise ValueError(f'{key}: lower bound exceeds upper bound.')
+
+   if not all(
+           math.isfinite(x) and x >= 0
+           for x in (a, b)
+   ):
+    raise ValueError(
+     f'{key}: use finite, non-negative numbers.'
+    )
+
+   if m['kind'] == 'range' and a > b:
+    raise ValueError(
+     f'{key}: lower bound exceeds upper bound.'
+    )
 
 def export(d,path):
  validate(d); path=Path(path)
