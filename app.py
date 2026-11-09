@@ -61,16 +61,78 @@ class App:
                 widget.drop_target_register(DND_FILES);widget.dnd_bind('<<Drop>>',self.drop)
         scientific=ScrollPanel(body,'Probe properties',350);body.add(scientific,weight=1)
         right=scientific.content
-        for key,label,options in [
-            ('type','Type',None),('serial','Serial number',None),
-            ('geometry','Cantilever geometry',['cantilever','v-shaped','else']),
-            ('cantilever_material','Cantilever material',['Si','else']),
-            ('tip_geometry','Tip geometry',['sharp','colloidal','else']),
-            ('tip_material','Tip base material',['Si','else','none']),
-            ('tip_material_detail','Tip material detail (e.g. SiO2)',None),
-            ('tip_coating','Tip coating',None),
-            ('detector_coating','Detector coating',['','none','Cr/Au','Al','else'])]:
-            self.entry(right,key,label,options,self.vars)
+        for key, label, options in [
+
+            (
+                    'manufacturer_info',
+                    'Manufacturer information',
+                    None
+            ),
+            (
+                    'base_shape',
+                    'Base shape',
+                    [
+                        'RECTANGULAR',
+                        'V_SHAPED',
+                        'ELSE'
+                    ]
+            ),
+            (
+                    'base_material',
+                    'Base material',
+                    [
+                        'Si',
+                        'ELSE'
+                    ]
+            ),
+            (
+                    'tip_shape',
+                    'Tip shape',
+                    [
+                        'SHARP',
+                        'COLLOIDAL',
+                        'ELSE'
+                    ]
+            ),
+            (
+                    'tip_material',
+                    'Tip material',
+                    [
+                        'Si',
+                        'ELSE',
+                        'NONE'
+                    ]
+            ),
+            (
+                    'particle_material',
+                    'Particle material',
+                    None
+            ),
+            (
+                    'tip_coating',
+                    'Tip coating',
+                    None
+            ),
+            (
+                    'detector_coating',
+                    'Detector coating',
+                    [
+                        '',
+                        'NONE',
+                        'Cr/Au',
+                        'Al',
+                        'ELSE'
+                    ]
+            ),
+        ]:
+            self.entry(
+                right,
+                key,
+                label,
+                options,
+                self.vars
+            )
+
         for key,(label,unit,kind,_) in FIELDS.items():
             ttk.Label(right,text=f'{label} [{unit}] · '+('Value / ± error' if kind=='value_error' else 'Min / Max')).pack(anchor='w',pady=(7,0))
             row=ttk.Frame(right);row.pack(fill='x');vs=[tk.StringVar(),tk.StringVar()];self.numbers[key]=vs;widgets=[]
@@ -85,7 +147,18 @@ class App:
         ttk.Label(right,text='Blank = unknown. Si and cantilever may be defaults.\nCoating is separate from base material.',wraplength=280).pack(anchor='w',pady=8)
         metadata=ScrollPanel(body,'Manual inventory information',300);body.add(metadata,weight=1)
         panel=metadata.content
-        self.entry(panel,'premounted_afm_specific','Premounted / AFM-specific',['','Yes','No'],self.meta)
+        self.entry(
+            panel,
+            'premounted_type',
+            'Premounted type',
+            [
+                '',
+                'NON_PROPRIETARY',
+                'NANO_TA',
+                'NANO_IR'
+            ],
+            self.meta
+        )
         from preferences import DEFAULTS
         for key,label in [('manufacturer','Manufacturer'),('lab','Lab'),('storage_compartment','Storage compartment')]:
             ttk.Label(panel,text=label).pack(anchor='w',pady=(8,0))
@@ -95,13 +168,19 @@ class App:
             combo.pack(side='left',fill='x',expand=True);self.combos[key]=combo
             ttk.Button(row,text='Add…',width=7,command=lambda k=key:self.add_choice(k)).pack(side='right',padx=3)
             v.trace_add('write',self.unreview)
-        ttk.Label(panel,text='Position within storage compartment',font=('',10,'bold')).pack(anchor='w',pady=(18,4))
-        self.entry(panel,'position_row','Row (letter)',None,self.meta)
-        self.entry(panel,'position_column','Column (number)',None,self.meta)
-        ttk.Label(panel,text='Tip array within the probe box',font=('',10,'bold')).pack(anchor='w',pady=(18,4))
-        for key,label in [('tip_array_rows','Rows (number)'),('tip_array_columns','Columns (number)')]:
-            self.entry(panel,key,label,None,self.meta);self.meta[key].trace_add('write',self.update_count)
-        self.count=tk.StringVar(value='Number of tips: unknown');ttk.Label(panel,textvariable=self.count).pack(anchor='w',pady=8)
+        ttk.Label(
+            panel,
+            text='Tip box content',
+            font=('', 10, 'bold')
+        ).pack(anchor='w', pady=(18, 4))
+
+        self.entry(
+            panel,
+            'number_of_tips',
+            'Number of tips',
+            None,
+            self.meta
+        )
         self.review=tk.BooleanVar();ttk.Checkbutton(panel,text='Values manually reviewed',variable=self.review).pack(anchor='w',pady=18)
         ttk.Button(panel,text='Clear inventory fields',command=self.clear_inventory).pack(anchor='w')
         ttk.Label(panel,text='Inventory fields are kept when another photo is opened. Clear them for a new box if needed.',wraplength=240).pack(anchor='w',pady=8)
@@ -120,7 +199,7 @@ class App:
         self.setting=True
         for k,v in self.vars.items():v.set('' if self.data.get(k) is None else str(self.data.get(k,'')))
         for k,vs in self.numbers.items():
-            for v,n in zip(vs,['first','second']):v.set('' if self.data['measurements'][k][n] is None else str(self.data['measurements'][k][n]))
+            for v,n in zip(vs,['first','second']):v.set('' if self.data['readouts'][k][n] is None else str(self.data['readouts'][k][n]))
         self.setting=False;self.review.set(False);self.update_radius();self.update_warnings()
     def update_warnings(self):
         warnings=self.data.get('warnings',[])
@@ -137,11 +216,7 @@ class App:
             for v,n in zip(self.numbers['tip_radius'],values):v.set(str(n))
             self.radius_note.set('Tip radius is derived from particle diameter and tolerance.')
         else:self.radius_note.set('Particle diameter + tolerance enables derived radius.')
-    def update_count(self,*args):
-        try:
-            a=self.integer(self.meta['tip_array_rows'].get());b=self.integer(self.meta['tip_array_columns'].get())
-            self.count.set('Number of tips: '+str(a*b) if a and b else 'Number of tips: unknown')
-        except ValueError:self.count.set('Number of tips: enter positive whole numbers')
+
     def add_choice(self,key):
         if self.preferences is None:messagebox.showerror('Selection lists','Cannot save choices until the configuration error is resolved.');return
         value=simpledialog.askstring('Add selection','New '+key.replace('_',' ')+':',parent=self.root)
@@ -212,30 +287,114 @@ class App:
     def integer(value):
         value=value.strip()
         if not value:return None
-        if not value.isascii() or not value.isdigit() or int(value)<1:raise ValueError('Enter positive whole numbers for columns and tip array dimensions.')
+        if not value.isascii() or not value.isdigit() or int(value)<1:raise ValueError('Enter a positive whole number.')
         return int(value)
+
     def collect(self):
-        d=copy.deepcopy(self.data)
-        for k,v in self.vars.items():
-            value=self.number(v.get()) if k in ('particle_diameter_um','particle_tolerance_percent') else v.get().strip()
-            if value!=d.get(k):
-                if k in d['defaults']:d['defaults'].remove(k)
-                if k in ('particle_diameter_um','particle_tolerance_percent'):d['particle_source']='manual'
-                if k=='tip_material_detail':d['particle_material_source']='manual'
-            d[k]=value
-        for k,vs in self.numbers.items():
-            m=d['measurements'][k];values=[self.number(v.get()) for v in vs]
-            if values!=[m['first'],m['second']]:m['source']='manual'
-            m['first'],m['second']=values
-        # A formerly derived field becomes manual if the diameter/tolerance link is removed.
-        m=d['measurements']['tip_radius']
-        if (d['particle_diameter_um'] is None or d['particle_tolerance_percent'] is None) and m['source']=='derived':m['source']='manual'
-        for k,v in self.meta.items():
-            d[k]=self.integer(v.get()) if k in ('position_column','tip_array_rows','tip_array_columns') else v.get().strip()
-        d['position_row']=d['position_row'].upper()
-        d['premounted_afm_specific']={'':None,'Yes':True,'No':False}[d['premounted_afm_specific']]
-        d['reviewed']=self.review.get();d['ocr_text']=self.text.get('1.0','end').strip()
-        validate(d);derive_particle_radius(d);validate(d)
+
+        d = copy.deepcopy(self.data)
+
+        # --------------------------------------------------
+        # Probe properties
+        # --------------------------------------------------
+
+        for k, v in self.vars.items():
+
+            value = (
+                self.number(v.get())
+                if k in (
+                    'particle_diameter_um',
+                    'particle_tolerance_percent',
+                )
+                else v.get().strip()
+            )
+
+            if value != d.get(k):
+
+                if k in d['defaults']:
+                    d['defaults'].remove(k)
+
+            d[k] = value
+
+        # --------------------------------------------------
+        # Readouts
+        # --------------------------------------------------
+
+        for k, vs in self.numbers.items():
+
+            r = d['readouts'][k]
+
+            values = [
+                self.number(v.get())
+                for v in vs
+            ]
+
+            if values != [r['first'], r['second']]:
+                r['source'] = 'manual'
+
+            r['first'], r['second'] = values
+
+        # --------------------------------------------------
+        # Derived tip radius
+        # --------------------------------------------------
+
+        r = d['readouts']['tip_radius']
+
+        if (
+                d['particle_diameter_um'] is None
+                or d['particle_tolerance_percent'] is None
+        ) and r['source'] == 'derived':
+            r['source'] = 'manual'
+
+        # --------------------------------------------------
+        # Inventory metadata
+        # --------------------------------------------------
+
+        for k, v in self.meta.items():
+
+            if k == 'number_of_tips':
+
+                d[k] = self.integer(
+                    v.get()
+                )
+
+            elif k == 'premounted_type':
+
+                value = v.get().strip()
+
+                d[k] = (
+                    value
+                    if value
+                    else None
+                )
+
+            else:
+
+                d[k] = v.get().strip()
+
+        # --------------------------------------------------
+        # General metadata
+        # --------------------------------------------------
+
+        d['reviewed'] = self.review.get()
+
+        d['ocr_text'] = (
+            self.text.get(
+                '1.0',
+                'end'
+            ).strip()
+        )
+
+        # --------------------------------------------------
+        # Validation
+        # --------------------------------------------------
+
+        validate(d)
+
+        derive_particle_radius(d)
+
+        validate(d)
+
         return d
     def save(self,extension):
         if self.busy:return
