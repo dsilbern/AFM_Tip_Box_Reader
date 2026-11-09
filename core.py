@@ -2,6 +2,7 @@
 import csv, io, json, re, shutil, subprocess, tempfile
 from pathlib import Path
 from PIL import Image, ImageOps, ImageFilter
+from tip_class import generate_tip_class
 
 FIELDS = {
 
@@ -78,6 +79,8 @@ def blank():
   'responsible_person': '',
   'manufacturer': '',
   'manufacturer_info': '',
+  'multi_cantilever': False,
+  'cantilever_variant': '',
   'tip_class': '',
   'premounted_type': None,
   # -------------------------------------------------
@@ -1041,7 +1044,7 @@ def to_afm_tip_box(d):
    d.get("manufacturer_info"),
 
   "TIP_CLASS":
-   d.get("tip_class"),
+   generate_tip_class(d),
 
   "PREMOUNTED_TYPE":
    d.get("premounted_type"),

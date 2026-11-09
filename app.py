@@ -271,6 +271,8 @@ class App:
                 self.busy=False
                 if kind=='result':
                     filename=self.data.get('photo_filename');self.data=result;self.data['photo_filename']=filename
+
+                    from tip_class import generate_tip_class
                     self.fill();self.text.delete('1.0','end');self.text.insert('1.0',result['ocr_text'])
                     self.image=self.image.rotate(-result['rotation_clockwise'],expand=True);self.show()
                     self.status.set('OCR complete. Review probe values and manual inventory fields before export.')
