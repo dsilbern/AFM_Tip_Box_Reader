@@ -624,8 +624,20 @@ def apply_manufacturer_rules(
             s,
         )
 
+        parse_anasys_readouts(
+            d,
+            text,
+            s,
+        )
+
     elif manufacturer == "asylum":
         parse_asylum(
+            d,
+            text,
+            s,
+        )
+
+        parse_asylum_readouts(
             d,
             text,
             s,
@@ -647,6 +659,12 @@ def apply_manufacturer_rules(
 
     elif manufacturer == "nanotools":
         parse_nanotools(
+            d,
+            text,
+            s,
+        )
+
+        parse_nanotools_readouts(
             d,
             text,
             s,
