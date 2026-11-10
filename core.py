@@ -3,6 +3,9 @@ import csv, io, json, re, shutil, subprocess, tempfile
 from pathlib import Path
 from PIL import Image, ImageOps, ImageFilter
 from tip_class import generate_tip_class
+from parsing_rules import (
+    apply_manufacturer_rules,
+)
 
 FIELDS = {
 
@@ -132,8 +135,10 @@ def blank():
   'reviewed': False,
  }
 
+
 def parse(text):
  d = blank()
+
  d["ocr_text"] = text
 
  s = (
@@ -145,16 +150,21 @@ def parse(text):
   .replace("–", "-")
   .replace("—", "-")
  )
+
  # --------------------------------------------------
- # readouts
+ # Readouts
  # --------------------------------------------------
 
  for key, (_, unit, kind, aliases) in FIELDS.items():
 
-  label = "(?:" + "|".join(
+  label = (
+          "(?:"
+          + "|".join(
    re.escape(a)
    for a in aliases
-  ) + ")"
+  )
+          + ")"
+  )
 
   units = {
    "um": r"(?:um|ym|pm|yum)",
@@ -169,281 +179,205 @@ def parse(text):
    else "-"
   )
 
+  # ----------------------------------------------
+  # Range value
+  # ----------------------------------------------
+
   m = re.search(
-   label +
-   r"\s*[:=]?\s*" +
-   NUM +
-   r"\s*" +
-   sep +
-   r"\s*" +
-   NUM +
-   r"\s*" +
-   units +
-   r"\b",
-   s
+   label
+   + r"\s*[:=]?\s*"
+   + NUM
+   + r"\s*"
+   + sep
+   + r"\s*"
+   + NUM
+   + r"\s*"
+   + units
+   + r"\b",
+   s,
   )
 
-  if not m:
+  if m:
+
+   d["readouts"][key].update(
+    first=float(m[1]),
+    second=float(m[2]),
+    source="ocr",
+    evidence=m[0],
+   )
+
+   if (
+           kind == "value_error"
+           and (
+           "=" in m[0]
+           or "-"
+           in m[0]
+           or re.search(
+    r"\b(?:ym|pm)\b",
+    m[0],
+   )
+   )
+   ):
+    d["readouts"][key][
+     "source"
+    ] = "ocr_normalized"
+
+    d["warnings"].append(
+     key
+     + ": OCR symbols normalized; verify against photo."
+    )
+
    continue
 
-  d["readouts"][key].update(
-   first=float(m[1]),
-   second=float(m[2]),
-   source="ocr",
-   evidence=m[0],
+  # ----------------------------------------------
+  # Single value
+  # ----------------------------------------------
+
+  single = re.search(
+   label
+   + r"\s*[:=]?\s*"
+   + NUM
+   + r"\s*"
+   + units
+   + r"\b",
+   s,
   )
 
-  if (
-          kind == "value_error"
-          and (
-          "=" in m[0]
-          or "-"
-          in m[0]
-          or re.search(r"\b(?:ym|pm)\b", m[0])
-  )
-  ):
-   d["readouts"][key]["source"] = (
-    "ocr_normalized"
+  if single:
+   value = float(single[1])
+
+   #
+   # BudgetSensors,
+   # OPUS etc.
+   #
+   tolerance = value * 0.10
+
+   d["readouts"][key].update(
+    first=round(
+     value - tolerance,
+     8,
+    ),
+    second=round(
+     value + tolerance,
+     8,
+    ),
+    source="ocr_assumed",
+    evidence=single[0],
    )
 
    d["warnings"].append(
-    key +
-    ": OCR symbols normalized; verify against photo."
+    f"{key}: default ±10% tolerance assumed."
    )
 
  # --------------------------------------------------
- # Base Shape
+ # Geometry
  # --------------------------------------------------
 
- if re.search(r"v[ -]shaped", s):
-
-  d["base_shape"] = "V_SHAPED"
-
-  if "base_shape" in d["defaults"]:
-   d["defaults"].remove("base_shape")
-
- # --------------------------------------------------
- # Materials
- # --------------------------------------------------
-
- if re.search(r"\bsilicon\b|\bsi\b", s):
-
-  if "base_material" in d["defaults"]:
-   d["defaults"].remove(
-    "base_material"
-   )
-
- m = re.search(
-  r"tip material\s*[:=]\s*(silicon|si|none|[^\n/]+)",
-  s
- )
-
- if m:
-
-  d["tip_material"] = (
-   "Si"
-   if m[1] in ("silicon", "si")
-   else (
-    "none"
-    if m[1] == "none"
-    else m[1].strip()
-   )
-  )
-
-  if "tip_material" in d["defaults"]:
-   d["defaults"].remove(
-    "tip_material"
-   )
-
- # --------------------------------------------------
- # Coatings
- # --------------------------------------------------
-
- m = re.search(
-  r"tip side\s*:\s*([^\n]+)",
-  text,
-  re.I
- )
-
- if m:
-  d["tip_coating"] = m[1].strip()
-
- m = re.search(
-  r"detector(?: side)?\s*:\s*([^\n]+)",
-  text,
-  re.I
- )
-
- if m:
-  v = m[1]
-
-  d["detector_coating"] = (
-   "Cr/Au"
-   if re.search(r"cr\s*/\s*au", v, re.I)
-   else (
-    "Al"
-    if re.search(
-     r"\bal\b|aluminium|aluminum",
-     v,
-     re.I,
-    )
-    else (
-     "none"
-     if re.search(
-      r"none|uncoated",
-      v,
-      re.I,
-     )
-     else v.strip()
-    )
-   )
-  )
-
- # --------------------------------------------------
- # Manufacturer Info
- # --------------------------------------------------
-
- info = []
-
- m = re.search(
-  r"type\s*:\s*([^\n]+)",
-  text,
-  re.I
- )
-
- if m:
-  info.append(m[1].strip())
-
- m = re.search(
-  r"s/n\s*:\s*([^\n]+)",
-  text,
-  re.I
- )
-
- if m:
-  info.append(
-   "S/N: " +
-   re.sub(
-    r"\s+",
-    "",
-    m[1]
-   )
-  )
-
- m = re.search(
-  r"serial(?: number)?\s*:\s*([^\n]+)",
-  text,
-  re.I
- )
-
- if m:
-  info.append(
-   "Serial: " +
-   re.sub(
-    r"\s+",
-    "",
-    m[1]
-   )
-  )
-
- if info:
-  d["manufacturer_info"] = (
-   " | ".join(info)
-  )
-
- # --------------------------------------------------
- # Manufacturer
- # --------------------------------------------------
-
- for manufacturer in (
-   "nanosensors",
-   "nanoandmore",
-   "nanotools",
-   "mikromasch",
-   "anasys",
-   "asylum",
-   "opus",
+ if re.search(
+         r"v[ -]shaped",
+         s,
  ):
 
-  if manufacturer in re.sub(
-          r"\s+",
-          "",
-          s
+  d["base_shape"] = (
+   "V_SHAPED"
+  )
+
+  if (
+          "base_shape"
+          in d["defaults"]
   ):
-   d["manufacturer"] = (
-    manufacturer
+   d["defaults"].remove(
+    "base_shape"
    )
-   break
 
  # --------------------------------------------------
- # Colloidal Tips
+ # Manufacturer-specific rules
  # --------------------------------------------------
 
- if "colloidal" in s:
+ apply_manufacturer_rules(
+  d,
+  text,
+  s,
+ )
+
+ # --------------------------------------------------
+ # Colloidal
+ # --------------------------------------------------
+
+ if (
+         "colloidal" in s
+         or "colloidal particle" in s
+ ):
 
   d["tip_shape"] = (
    "COLLOIDAL"
   )
 
-  if "tip_shape" in d["defaults"]:
+  if (
+          "tip_shape"
+          in d["defaults"]
+  ):
    d["defaults"].remove(
     "tip_shape"
    )
 
   m = re.search(
-   r"diameter\s*:\s*[_ ]*" +
-   NUM +
-   r"\s*(?:um|ym|pm|yum)\b",
-   s
+   r"diameter\s*[:=]?\s*[_ ]*"
+   + NUM
+   + r"\s*(?:um|ym|pm|yum)\b",
+   s,
   )
 
   if m:
-   d["particle_diameter_um"] = (
-    float(m[1])
-   )
+   d[
+    "particle_diameter_um"
+   ] = float(m[1])
 
   t = re.search(
-   r"range\s*:\s*[_ ]*"
+   r"range\s*[:=]?\s*[_ ]*"
    r"(?:±|=|\+|-)?\s*"
-   + NUM +
-   r"\s*%",
-   s
+   + NUM
+   + r"\s*%",
+   s,
   )
 
   if t:
-   d["particle_tolerance_percent"] = (
-    float(t[1])
-   )
+   d[
+    "particle_tolerance_percent"
+   ] = float(t[1])
 
   m = re.search(
    r"(?:☑|\[x\])\s*"
    r"(sio[₂2]|gold|ps|pmma|"
    r"borosilicate glass)",
-   s
+   s,
   )
 
   if m:
    d["particle_material"] = (
     "SiO2"
-    if m[1] in (
-     "sio2",
-     "sio₂",
-    )
+    if m[1]
+       in (
+        "sio2",
+        "sio₂",
+       )
     else m[1]
-   )
-
-  if not d["particle_material"]:
-   d["warnings"].append(
-    "Colloidal particle material: verify selected checkbox."
    )
 
   derive_particle_radius(d)
 
  else:
 
-  d["tip_shape"] = "SHARP"
+  if (
+          d["tip_shape"]
+          != "SPHERICAL"
+  ):
+   d["tip_shape"] = (
+    "SHARP"
+   )
 
  return d
+
 
 def derive_particle_radius(d):
  diameter=d.get('particle_diameter_um');tolerance=d.get('particle_tolerance_percent')
