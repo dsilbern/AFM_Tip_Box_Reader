@@ -4,20 +4,27 @@ Next-generation GUI prototype
 """
 
 import sys
+from pathlib import Path
+from shutil import which
 
-from PySide6.QtCore import Qt
-from PySide6.QtGui import QAction, QPixmap
+from PIL import Image
+from PySide6.QtCore import QProcess, Qt, Signal
+from PySide6.QtGui import QAction, QImage, QPixmap
 from PySide6.QtWidgets import (
     QApplication,
+    QDialog,
     QFileDialog,
     QFormLayout,
     QGroupBox,
     QHBoxLayout,
+    QInputDialog,
     QLabel,
     QLineEdit,
     QMainWindow,
     QMessageBox,
     QPlainTextEdit,
+    QPushButton,
+    QSizePolicy,
     QSplitter,
     QStackedWidget,
     QToolBar,
@@ -27,15 +34,37 @@ from PySide6.QtWidgets import (
 )
 
 from core import (
+    FIELDS,
     blank,
     load_image,
     recognize,
     export,
 )
 
+from preferences import DEFAULTS, Preferences
+
 from tip_class import (
     generate_tip_class,
 )
+
+
+def readout_label(key, label):
+    unit = FIELDS[key][1]
+    return f"{label} ({'µm' if unit == 'um' else unit})"
+
+
+def format_readout(readout):
+    first = readout["first"]
+    second = readout["second"]
+    if first is None:
+        return ""
+    if second is None:
+        return f"{first:g}"
+
+    if readout["kind"] == "range" or readout["source"] == "ocr_assumed":
+        return f"{(first + second) / 2:.12g} ± {abs(second - first) / 2:.12g}"
+    return f"{first:.12g} ± {second:.12g}"
+
 
 # ==========================================================
 # Image Viewer
@@ -43,16 +72,37 @@ from tip_class import (
 
 class ImageViewer(QLabel):
 
-    def __init__(self):
+    file_dropped = Signal(str)
+
+    def __init__(self, accept_files=False):
         super().__init__()
 
         self.setAlignment(Qt.AlignCenter)
-        self.setText("Drop or open a photo")
+        self.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Ignored)
+        self.setAcceptDrops(accept_files)
         self.pixmap_original = None
 
-    def set_image(self, filename):
-        self.pixmap_original = QPixmap(filename)
+    @staticmethod
+    def dropped_file(event):
+        urls = event.mimeData().urls()
+        if len(urls) == 1 and urls[0].isLocalFile():
+            path = urls[0].toLocalFile()
+            if Path(path).is_file():
+                return path
+        return None
 
+    def dragEnterEvent(self, event):
+        if self.dropped_file(event):
+            event.acceptProposedAction()
+
+    def dropEvent(self, event):
+        filename = self.dropped_file(event)
+        if filename:
+            event.acceptProposedAction()
+            self.file_dropped.emit(filename)
+
+    def set_image(self, image):
+        self.pixmap_original = QPixmap.fromImage(image)
         self.update_view()
 
     def resizeEvent(self, event):
@@ -75,9 +125,81 @@ class ImageViewer(QLabel):
         )
 
 
-# ==========================================================
-# Main Window
-# ==========================================================
+class CameraDialog(QDialog):
+    WIDTH = 1280
+    HEIGHT = 720
+    FRAME_SIZE = WIDTH * HEIGHT * 3
+
+    def __init__(self, ffmpeg, device, parent):
+        super().__init__(parent)
+        self.setWindowTitle(f"USB Camera ({device})")
+        self.resize(900, 600)
+        self.frame = None
+        self.pending = bytearray()
+
+        layout = QVBoxLayout(self)
+        self.preview = ImageViewer()
+        self.preview.setText("Waiting for camera…")
+        layout.addWidget(self.preview, stretch=1)
+
+        self.status = QLabel()
+        self.status.setWordWrap(True)
+        layout.addWidget(self.status)
+
+        buttons = QHBoxLayout()
+        self.capture = QPushButton("Capture")
+        self.capture.setEnabled(False)
+        self.capture.clicked.connect(self.accept)
+        buttons.addWidget(self.capture)
+        close = QPushButton("Close")
+        close.clicked.connect(self.reject)
+        buttons.addWidget(close)
+        layout.addLayout(buttons)
+
+        self.process = QProcess(self)
+        self.process.readyReadStandardOutput.connect(self.read_frames)
+        self.process.errorOccurred.connect(self.camera_error)
+        self.process.finished.connect(self.camera_finished)
+        self.finished.connect(self.stop_camera)
+        self.process.start(ffmpeg, [
+            "-nostdin", "-loglevel", "error", "-f", "v4l2", "-i", device,
+            "-vf", f"scale={self.WIDTH}:{self.HEIGHT}:force_original_aspect_ratio=decrease,"
+                   f"pad={self.WIDTH}:{self.HEIGHT}:(ow-iw)/2:(oh-ih)/2,setsar=1",
+            "-an", "-c:v", "rawvideo", "-threads:v", "1", "-pix_fmt", "rgb24",
+            "-f", "rawvideo", "pipe:1",
+        ])
+
+    def read_frames(self):
+        self.pending.extend(bytes(self.process.readAllStandardOutput()))
+        # Pipe reads may contain partial frames or several frames at once.
+        complete = len(self.pending) // self.FRAME_SIZE * self.FRAME_SIZE
+        if complete == 0:
+            return
+        self.frame = bytes(self.pending[complete - self.FRAME_SIZE:complete])
+        del self.pending[:complete]
+        image = QImage(
+            self.frame, self.WIDTH, self.HEIGHT, self.WIDTH * 3, QImage.Format.Format_RGB888
+        )
+        self.preview.set_image(image)
+        self.capture.setEnabled(True)
+
+    def camera_error(self, error):
+        if error == QProcess.ProcessError.FailedToStart:
+            self.status.setText(self.process.errorString())
+
+    def camera_finished(self):
+        details = bytes(self.process.readAllStandardError()).decode(errors="replace").strip()
+        self.status.setText(details or "The camera feed ended.")
+
+    def stop_camera(self):
+        self.process.readyReadStandardOutput.disconnect(self.read_frames)
+        if self.process.state() != QProcess.ProcessState.NotRunning:
+            self.process.kill()
+            self.process.waitForFinished(1000)
+
+    def captured_image(self):
+        return Image.frombytes("RGB", (self.WIDTH, self.HEIGHT), self.frame)
+
 
 class MainWindow(QMainWindow):
 
@@ -85,9 +207,14 @@ class MainWindow(QMainWindow):
 
         super().__init__()
 
-        self.image_path = None
+        self.image = None
         self.ocr_result = None
         self.data = blank()
+        try:
+            self.preferences = Preferences()
+        except (OSError, ValueError, AttributeError) as exc:
+            self.preferences = None
+            self.statusBar().showMessage(f"Could not load selection lists: {exc}")
 
         self.setWindowTitle(
             "AFM Box Reader (PySide6)"
@@ -97,6 +224,41 @@ class MainWindow(QMainWindow):
 
         self.build_toolbar()
         self.build_ui()
+
+    @staticmethod
+    def editable_choice(values):
+        combo = QComboBox()
+        combo.setEditable(True)
+        combo.setInsertPolicy(QComboBox.InsertPolicy.NoInsert)
+        combo.addItems(values)
+        return combo
+
+    def add_choice_row(self, form, key, label):
+        choices = self.preferences.choices if self.preferences else DEFAULTS
+        combo = self.editable_choice(["", *choices[key]])
+        row = QHBoxLayout()
+        row.addWidget(combo, stretch=1)
+        button = QPushButton("Add…")
+        button.setEnabled(self.preferences is not None)
+        button.clicked.connect(lambda: self.add_choice(key, label, combo))
+        row.addWidget(button)
+        form.addRow(label, row)
+        return combo
+
+    def add_choice(self, key, label, combo):
+        value, accepted = QInputDialog.getText(
+            self, "Add selection", label, text=combo.currentText()
+        )
+        if not accepted:
+            return
+        try:
+            value = self.preferences.add(key, value)
+        except (OSError, ValueError) as exc:
+            QMessageBox.warning(self, "Save selection", str(exc))
+            return
+        if combo.findText(value) == -1:
+            combo.addItem(value)
+        combo.setCurrentText(value)
 
     # ------------------------------------------------------
     # Toolbar
@@ -120,6 +282,10 @@ class MainWindow(QMainWindow):
         toolbar.addAction(
             open_action
         )
+
+        camera_action = QAction("USB Camera", self)
+        camera_action.triggered.connect(self.open_camera)
+        toolbar.addAction(camera_action)
 
         ocr_action = QAction(
             "OCR",
@@ -169,7 +335,9 @@ class MainWindow(QMainWindow):
 
         left = QVBoxLayout()
 
-        self.image_view = ImageViewer()
+        self.image_view = ImageViewer(accept_files=True)
+        self.image_view.setText("Drop a photo here or use Open")
+        self.image_view.file_dropped.connect(self.load_photo)
 
         self.image_view.setMinimumHeight(
             400
@@ -209,23 +377,17 @@ class MainWindow(QMainWindow):
             inventory
         )
 
-        self.lab = QLineEdit()
-        self.storage = QLineEdit()
+        self.premounted_type = QComboBox()
+        self.premounted_type.addItems(["", "NON_PROPRIETARY", "NANO_TA", "NANO_IR"])
         self.number_of_tips = QLineEdit()
         self.tip_class = QLineEdit()
         self.tip_class.setReadOnly(
             True
         )
 
-        inventory_form.addRow(
-            "Lab",
-            self.lab
-        )
-
-        inventory_form.addRow(
-            "Storage",
-            self.storage
-        )
+        inventory_form.addRow("Premounted type", self.premounted_type)
+        self.lab = self.add_choice_row(inventory_form, "lab", "Lab")
+        self.storage = self.add_choice_row(inventory_form, "storage_compartment", "Storage")
 
         inventory_form.addRow(
             "Number of Tips",
@@ -253,13 +415,8 @@ class MainWindow(QMainWindow):
             general
         )
 
-        self.manufacturer = QLineEdit()
+        self.manufacturer = self.add_choice_row(general_form, "manufacturer", "Manufacturer")
         self.manufacturer_info = QLineEdit()
-
-        general_form.addRow(
-            "Manufacturer",
-            self.manufacturer
-        )
 
         general_form.addRow(
             "Manufacturer Information",
@@ -286,12 +443,15 @@ class MainWindow(QMainWindow):
         self.base_shape.addItems([
             "RECTANGULAR",
             "V_SHAPED",
+            "ELSE",
         ])
 
         self.tip_shape = QComboBox()
         self.tip_shape.addItems([
             "SHARP",
             "COLLOIDAL",
+            "SPHERICAL",
+            "ELSE",
         ])
 
         geometry_form.addRow(
@@ -320,8 +480,8 @@ class MainWindow(QMainWindow):
             materials
         )
 
-        self.base_material = QLineEdit()
-        self.tip_material = QLineEdit()
+        self.base_material = self.editable_choice(["Si", "ELSE"])
+        self.tip_material = self.editable_choice(["Si", "ELSE", "NONE"])
 
         materials_form.addRow(
             "Base Material",
@@ -350,7 +510,7 @@ class MainWindow(QMainWindow):
         )
 
         self.tip_coating = QLineEdit()
-        self.detector_coating = QLineEdit()
+        self.detector_coating = self.editable_choice(["", "NONE", "Cr/Au", "Al", "ELSE"])
 
         coatings_form.addRow(
             "Tip Coating",
@@ -385,27 +545,27 @@ class MainWindow(QMainWindow):
         self.resonance_frequency = QLineEdit()
 
         readout_form.addRow(
-            "Thickness",
+            readout_label("thickness", "Thickness"),
             self.thickness
         )
 
         readout_form.addRow(
-            "Length",
+            readout_label("length", "Length"),
             self.length
         )
 
         readout_form.addRow(
-            "Width",
+            readout_label("width", "Width"),
             self.width
         )
 
         readout_form.addRow(
-            "Spring Constant",
+            readout_label("spring_constant", "Spring Constant"),
             self.spring_constant
         )
 
         readout_form.addRow(
-            "Resonance Frequency",
+            readout_label("resonance_frequency", "Resonance Frequency"),
             self.resonance_frequency
         )
 
@@ -439,12 +599,12 @@ class MainWindow(QMainWindow):
         self.tip_radius = QLineEdit()
 
         sharp_form.addRow(
-            "Tip Height",
+            readout_label("tip_height", "Tip Height"),
             self.tip_height
         )
 
         sharp_form.addRow(
-            "Tip Radius",
+            readout_label("tip_radius", "Tip Radius"),
             self.tip_radius
         )
 
@@ -461,12 +621,12 @@ class MainWindow(QMainWindow):
         self.particle_material = QLineEdit()
 
         colloidal_form.addRow(
-            "Particle Diameter",
+            "Particle Diameter (µm)",
             self.particle_diameter
         )
 
         colloidal_form.addRow(
-            "Particle Tolerance",
+            "Particle Tolerance (%)",
             self.particle_tolerance
         )
 
@@ -554,7 +714,7 @@ class MainWindow(QMainWindow):
 
     def fill_from_data(self, d):
 
-        self.manufacturer.setText(
+        self.manufacturer.setCurrentText(
             d.get("manufacturer", "")
         )
 
@@ -570,11 +730,11 @@ class MainWindow(QMainWindow):
             d.get("tip_shape", "SHARP")
         )
 
-        self.base_material.setText(
+        self.base_material.setCurrentText(
             d.get("base_material", "")
         )
 
-        self.tip_material.setText(
+        self.tip_material.setCurrentText(
             d.get("tip_material", "")
         )
 
@@ -582,7 +742,7 @@ class MainWindow(QMainWindow):
             d.get("tip_coating", "")
         )
 
-        self.detector_coating.setText(
+        self.detector_coating.setCurrentText(
             d.get("detector_coating", "")
         )
 
@@ -590,48 +750,8 @@ class MainWindow(QMainWindow):
         # Readouts
         # ---------------------
 
-        def fmt(readout):
-
-            a = readout["first"]
-            b = readout["second"]
-
-            if a is None:
-                return ""
-
-            if a == b:
-                return str(a)
-
-            return f"{a} - {b}"
-
-        r = d["readouts"]
-
-        self.thickness.setText(
-            fmt(r["thickness"])
-        )
-
-        self.length.setText(
-            fmt(r["length"])
-        )
-
-        self.width.setText(
-            fmt(r["width"])
-        )
-
-        self.spring_constant.setText(
-            fmt(r["spring_constant"])
-        )
-
-        self.resonance_frequency.setText(
-            fmt(r["resonance_frequency"])
-        )
-
-        self.tip_height.setText(
-            fmt(r["tip_height"])
-        )
-
-        self.tip_radius.setText(
-            fmt(r["tip_radius"])
-        )
+        for key, readout in d["readouts"].items():
+            getattr(self, key).setText(format_readout(readout))
 
         # ---------------------
         # Colloidal
@@ -668,11 +788,12 @@ class MainWindow(QMainWindow):
         # Inventory
         # ---------------------
 
-        self.lab.setText(
+        self.premounted_type.setCurrentText(d.get("premounted_type") or "")
+        self.lab.setCurrentText(
             d.get("lab", "")
         )
 
-        self.storage.setText(
+        self.storage.setCurrentText(
             d.get(
                 "storage_compartment",
                 ""
@@ -698,7 +819,7 @@ class MainWindow(QMainWindow):
         d = dict(self.data)
 
         d["manufacturer"] = (
-            self.manufacturer.text().strip()
+            self.manufacturer.currentText().strip()
         )
 
         d["manufacturer_info"] = (
@@ -714,11 +835,11 @@ class MainWindow(QMainWindow):
         )
 
         d["base_material"] = (
-            self.base_material.text().strip()
+            self.base_material.currentText().strip()
         )
 
         d["tip_material"] = (
-            self.tip_material.text().strip()
+            self.tip_material.currentText().strip()
         )
 
         d["tip_coating"] = (
@@ -726,14 +847,23 @@ class MainWindow(QMainWindow):
         )
 
         d["detector_coating"] = (
-            self.detector_coating.text().strip()
+            self.detector_coating.currentText().strip()
         )
 
         d["particle_material"] = (
             self.particle_material.text().strip()
         )
 
+        d.update(self.inventory_choices())
+
         return d
+
+    def inventory_choices(self):
+        return {
+            "lab": self.lab.currentText().strip(),
+            "storage_compartment": self.storage.currentText().strip(),
+            "premounted_type": self.premounted_type.currentText() or None,
+        }
 
     def update_tip_class(self):
 
@@ -780,18 +910,65 @@ class MainWindow(QMainWindow):
             "Images (*.png *.jpg *.jpeg *.bmp *.tif *.tiff)"
         )
 
-        if not filename:
+        if filename:
+            self.load_photo(filename)
+
+    def load_photo(self, filename):
+        try:
+            image = load_image(filename)
+        except (OSError, ValueError, Image.DecompressionBombError) as exc:
+            QMessageBox.warning(self, "Image Error", str(exc))
             return
 
-        self.image_path = filename
+        self.set_photo(image)
 
-        self.image_view.set_image(
-            filename
+    def set_photo(self, image):
+        preview = QImage(
+            image.tobytes(), image.width, image.height, image.width * 3,
+            QImage.Format.Format_RGB888,
         )
+        self.image_view.set_image(preview)
+        self.image = image
+
+    def open_camera(self):
+        devices = sorted(Path("/dev").glob("video[0-9]*"))
+        if not devices:
+            QMessageBox.warning(self, "USB Camera", "No camera device found.")
+            return
+
+        ffmpeg = which("ffmpeg")
+        if ffmpeg is None:
+            QMessageBox.warning(self, "USB Camera", "FFmpeg is required for the camera feed.")
+            return
+
+        cameras = []
+        for device in devices:
+            name_file = Path("/sys/class/video4linux") / device.name / "name"
+            try:
+                name = name_file.read_text().strip()
+            except OSError:
+                name = "Camera"
+            cameras.append(f"{name} ({device})")
+
+        index = 0
+        if len(cameras) > 1:
+            selection, accepted = QInputDialog.getItem(
+                self, "USB Camera", "Camera device", cameras, editable=False
+            )
+            if not accepted:
+                return
+            index = cameras.index(selection)
+
+        dialog = CameraDialog(ffmpeg, str(devices[index]), self)
+        try:
+            if dialog.exec() == QDialog.DialogCode.Accepted:
+                self.set_photo(dialog.captured_image())
+        finally:
+            dialog.deleteLater()
 
     def run_ocr(self):
 
-        if not self.image_path:
+        if self.image is None:
             QMessageBox.warning(
                 self,
                 "No image",
@@ -802,13 +979,12 @@ class MainWindow(QMainWindow):
 
         try:
 
-            image = load_image(
-                self.image_path
-            )
-
             result = recognize(
-                image
+                self.image
             )
+            result.update({
+                key: value for key, value in self.inventory_choices().items() if value
+            })
 
             self.ocr_result = result
             self.data = result
@@ -821,11 +997,16 @@ class MainWindow(QMainWindow):
                 result["ocr_text"]
             )
 
-            QMessageBox.information(
-                self,
-                "OCR",
-                "OCR completed."
-            )
+            message = QMessageBox(self)
+            message.setWindowTitle("OCR")
+            if result["warnings"]:
+                message.setIcon(QMessageBox.Icon.Warning)
+                message.setText("OCR completed. Review the flagged values against the photo.")
+                message.setDetailedText("\n".join(result["warnings"]))
+            else:
+                message.setIcon(QMessageBox.Icon.Information)
+                message.setText("OCR completed.")
+            message.exec()
 
         except Exception as exc:
 

@@ -63,6 +63,11 @@ KNOWN_MANUFACTURERS = {
 
 def detect_manufacturer(text, s):
 
+    if re.search(r"\bhq\s*:\s*[a-z]+\d", s):
+        return "mikromasch"
+    if re.search(r"\b(?:ppp|cdt)-[a-z0-9]+-\d+\b", s):
+        return "nanosensors"
+
     for manufacturer, aliases in (
         KNOWN_MANUFACTURERS.items()
     ):
@@ -86,18 +91,18 @@ def parse_nanosensors(
 ):
 
     m = re.search(
-        r"type\s*:\s*([^\n]+)",
+        r"\btype[ \t]*:[ \t]*[= ]*([A-Z0-9]+(?:-[A-Z0-9]+)+)\b",
         text,
         re.I,
     )
 
+    if not m:
+        m = re.search(r"^\s*((?:PPP|CDT)-[A-Z0-9-]+)\s*$", text, re.I | re.M)
     if m:
-        d["manufacturer_info"] = (
-            m[1].strip()
-        )
+        d["manufacturer_info"] = m[1]
 
     m = re.search(
-        r"s/n\s*:\s*([^\n]+)",
+        r"s/n\s*:\s*([A-Z0-9]+)",
         text,
         re.I,
     )
@@ -250,7 +255,7 @@ def parse_budgetsensors_readouts(
     # Res. Freq.
 
     m = re.search(
-        r"resonant.*?([0-9]+(?:\.[0-9]+)?)\s*khz",
+        r"resonant[^\n]*?\n?[^\n]*?\b([0-9]+(?:\.[0-9]+)?)\s*khz",
         s,
         re.I | re.S,
     )
@@ -269,7 +274,7 @@ def parse_budgetsensors_readouts(
     # Force Constant
 
     m = re.search(
-        r"force.*?constant.*?([0-9]+(?:\.[0-9]+)?)\s*n\s*/\s*m",
+        r"force\s+constant[^\n]*?\n?[^\n]*?\b([0-9]+(?:\.[0-9]+)?)\s*n\s*(?:/\s*i?|i)\s*m",
         s,
         re.I | re.S,
     )
@@ -296,7 +301,7 @@ def parse_anasys(
 ):
 
     m = re.search(
-        r"model\s*:\s*([^\n]+)",
+        r"model\s*:\s*([A-Z0-9-]+)",
         text,
         re.I,
     )
@@ -312,7 +317,7 @@ def parse_anasys_readouts(
 ):
 
     m = re.search(
-        r"res\.\s*freq.*?([0-9.]+)\s*±\s*([0-9.]+)",
+        r"res\.\s*freq[^\n]*?([0-9]+(?:\.[0-9]+)?)\s*(?:±|\+\s*/\s*-|\+)\s*([0-9]+(?:\.[0-9]+)?)",
         s,
         re.I,
     )
@@ -359,7 +364,7 @@ def parse_asylum(
 ):
 
     m = re.search(
-        r"model\s*:\s*([^\n]+)",
+        r"model\s*:\s*([A-Z0-9-]+)",
         text,
         re.I,
     )
@@ -445,14 +450,25 @@ def parse_opus(
 ):
 
     m = re.search(
-        r"\b([0-9A-Z\-]{4,})\b",
+        r"\b(?=[A-Z0-9]*\d)([A-Z0-9]+(?:-[A-Z0-9]+)+)\b",
         text,
     )
 
-    if m:
-        d["manufacturer_info"] = (
-            m[1]
-        )
+    if not m:
+        return
+
+    d["manufacturer_info"] = m[1]
+    for key, unit in (
+        ("resonance_frequency", r"khz"),
+        ("spring_constant", r"n\s*/\s*(?:m|in)"),
+    ):
+        matches = list(re.finditer(rf"\b(\d+(?:\.\d+)?)\s*{unit}\b", s))
+        if len(matches) == 1 and d["readouts"][key]["first"] is None:
+            match = matches[0]
+            value = float(match[1])
+            d["readouts"][key].update(
+                first=value, second=value, source="ocr", evidence=match[0],
+            )
 
 
 # ==========================================================
@@ -476,13 +492,20 @@ def parse_mikromasch(
             m[0]
         )
 
-    if (
-        "cantilever a" in s
-        and "cantilever b" in s
-        and "cantilever c" in s
-    ):
+    if re.search(r"\b(?:beam silicon cantilevers|cantilever [abc])\b", s):
         d["multi_cantilever"] = (
             True
+        )
+
+    height = re.search(
+        r"tip height[ \t]*,\s*(?:um|ym|pm)\s*[^\w\s]*\s*"
+        r"\d+(?:\.\d+)?\s*\(\s*(\d+(?:\.\d+)?)\s*-\s*(\d+(?:\.\d+)?)\s*\)",
+        s,
+    )
+    if height:
+        d["readouts"]["tip_height"].update(
+            first=float(height[1]), second=float(height[2]),
+            source="ocr", evidence=height[0],
         )
 
 
@@ -510,19 +533,21 @@ def parse_nanotools(
         d["tip_shape"] = "SPHERICAL"
 
     m = re.search(
-        r"radius\s*:\s*([0-9.]+)\s*nm",
+        r"radius\s*:\s*(\d+(?:\.\d+)?)\s*nm"
+        r"(?:\s*\(\s*(?:±|\+\s*/\s*-)\s*(\d+(?:\.\d+)?)\s*nm\s*\))?",
         s,
     )
 
     if m:
 
         r = float(m[1])
+        tolerance = float(m[2]) if m[2] else 0.0
 
         d["readouts"][
             "tip_radius"
         ].update(
-            first=r,
-            second=r,
+            first=r - tolerance,
+            second=r + tolerance,
             source="ocr",
             evidence=m[0],
         )
@@ -535,7 +560,7 @@ def parse_nanotools_readouts(
     patterns = {
 
         "length":
-            r"\bl\s*:\s*([0-9.]+)\s*um",
+            r"\b[l1]\s*:\s*([0-9]+(?:\.[0-9]+)?)\s*(?:um|pm|ym)\b",
 
         "width":
             r"\bw\s*:\s*([0-9.]+)\s*um",
@@ -563,9 +588,10 @@ def parse_nanotools_readouts(
 
         v = float(m[1])
 
-        d["readouts"][key].update(
+        readout = d["readouts"][key]
+        readout.update(
             first=v,
-            second=v,
+            second=0.0 if readout["kind"] == "value_error" else v,
             source="ocr",
             evidence=m[0],
         )

@@ -170,7 +170,7 @@ def parse(text):
    "um": r"(?:um|ym|pm|yum)",
    "nm": r"nm",
    "kHz": r"khz",
-   "N/m": r"n\s*/\s*m",
+   "N/m": r"n\s*(?:/\s*i?|i)\s*m",
   }[unit]
 
   sep = (
@@ -197,7 +197,7 @@ def parse(text):
    s,
   )
 
-  if m:
+  if m and (kind != "value_error" or float(m[2]) <= float(m[1])):
 
    d["readouts"][key].update(
     first=float(m[1]),
@@ -443,9 +443,9 @@ def score(d):
          ) * 10
  )
 
- score += bool(d.get("manufacturer")) * 2
+ score += bool(d.get("manufacturer")) * 5
 
- score += bool(d.get("manufacturer_info")) * 2
+ score += bool(d.get("manufacturer_info")) * 4
 
  score += bool(d.get("detector_coating"))
 
@@ -498,250 +498,131 @@ def checkbox_material(image):
 
 
 def recognize(image, auto=True, progress=None):
- candidates = []
+ angles = (0, 90, 180, 270) if auto else (0,)
+ # Crop once. The original framing is also useful when a label has shadows,
+ # glare, multiple printed sections, or an off-centre position.
+ regions = (label_crop(image), image)
+ if regions[0].size == image.size:
+  regions = (image,)
 
- for angle in ([0, 90, 180, 270] if auto else [0]):
+ def prepare(region, angle, size):
+  gray = ImageOps.grayscale(region)
+  gray.thumbnail((size, size), Image.Resampling.LANCZOS)
+  return ImageOps.autocontrast(gray.rotate(-angle, expand=True), cutoff=1)
 
+ def text_score(text):
+  words = re.findall(
+   r"\b(?:technical|material|silicon|coating|cantilever|thickness|"
+   r"length|width|frequency|constant|serial|probe|probes|model|type)\b",
+   text.lower(),
+  )
+  return len(set(words))
+
+ orientations = []
+ for angle in angles:
   if progress:
-   progress(
-    "Checking orientation "
-    + str(angle)
-    + "° …"
-   )
+   progress(f"Checking orientation {angle}° …")
+  for region in regions:
+   text = ocr(prepare(region, angle, 1700), 11)
+   parsed = parse(text)
+   orientations.append((score(parsed) + 2 * text_score(text), angle, text, parsed))
 
-  oriented = image.rotate(
-   -angle,
-   expand=True
-  )
+ if max(candidate[0] for candidate in orientations) < 15:
+  for angle in angles:
+   text = ocr(prepare(image, angle, 2000), 6)
+   parsed = parse(text)
+   orientations.append((score(parsed) + 2 * text_score(text), angle, text, parsed))
 
-  gray = ImageOps.autocontrast(
-   ImageOps.grayscale(
-    label_crop(oriented)
-   )
-  )
-
-  txt = ocr(gray)
-
-  data = parse(txt)
-
-  candidates.append(
-   (
-    score(data),
-    angle,
-    data,
-    gray,
-    txt,
-   )
-  )
-
- _, angle, data, gray, txt = max(
-  candidates,
-  key=lambda x: x[0]
- )
+ _, angle, _, _ = max(orientations, key=lambda candidate: candidate[0])
+ results = [(text, parsed) for _, rotation, text, parsed in orientations if rotation == angle]
 
  if progress:
-  progress(
-   "Refining label recognition …"
-  )
+  progress("Refining label recognition …")
 
- factor = min(
-  2.0,
-  2600 / max(gray.size)
- )
-
- large = gray.resize(
-  (
-   max(
-    1,
-    int(gray.width * factor)
-   ),
-   max(
-    1,
-    int(gray.height * factor)
-   ),
-  ),
-  Image.Resampling.LANCZOS,
- )
-
- variants = [
-
-  (
-   large.filter(
-    ImageFilter.UnsharpMask(
-     radius=1,
-     percent=140,
-     threshold=3,
-    )
-   ),
-   6,
-  ),
-
-  (
-   large.point(
-    lambda p:
-    255
-    if p > 130
-    else 0
-   ),
-   6,
-  ),
-
-  (
-   large,
-   11,
-  ),
- ]
-
- texts = [txt]
- passes = [data]
-
- for variant, psm in variants:
-  text = ocr(
-   variant,
-   psm,
-  )
-
-  texts.append(text)
-
-  passes.append(
-   parse(text)
-  )
-
- best = max(
-  passes,
-  key=score
- )
-
- data = best
-
- # --------------------------------------------------
- # Merge missing fields
- # --------------------------------------------------
-
- for candidate in passes:
-
-  for key, m in candidate[
-   "readouts"
-  ].items():
-
-   existing = data[
-    "readouts"
-   ][key]
-
-   if (
-           existing["first"] is None
-           and m["first"] is not None
-   ):
-
-    data["readouts"][
-     key
-    ] = dict(m)
-
-   elif (
-           existing["first"] is not None
-           and m["first"] is not None
-           and (
-             existing["first"],
-             existing["second"],
-           )
-           !=
-           (
-             m["first"],
-             m["second"],
-           )
-   ):
-
-    data["warnings"].append(
-     key
-     + ": OCR passes disagree; verify against photo."
-    )
-
-  for key in (
-    "manufacturer",
-    "manufacturer_info",
-    "tip_coating",
-    "detector_coating",
-    "particle_diameter_um",
-    "particle_tolerance_percent",
-    "particle_material",
+ gray = prepare(regions[0], angle, 2600)
+ for region in regions:
+  large = prepare(region, angle, 2600)
+  for variant, psm in (
+   (large, 11),
+   (large, 6),
+   (large.filter(ImageFilter.UnsharpMask(radius=1, percent=140, threshold=3)), 11),
   ):
+   text = ocr(variant, psm)
+   results.append((text, parse(text)))
 
-   if (
-           data.get(key)
-           in ("", None)
-           and candidate.get(key)
-           not in ("", None)
-   ):
-    data[key] = candidate[key]
-
- # --------------------------------------------------
- # Majority vote on readouts
- # --------------------------------------------------
+ best_text, best = max(results, key=lambda item: score(item[1]) + text_score(item[0]))
+ data = dict(best)
+ data["readouts"] = dict(best["readouts"])
+ data["warnings"] = [
+  warning for warning in best["warnings"]
+  if not warning.endswith(("default ±10% tolerance assumed.",
+                           "OCR symbols normalized; verify against photo."))
+ ]
 
  from collections import Counter
 
  for key in FIELDS:
-
-  values = [
-
-   (
-    p["readouts"][key]["first"],
-    p["readouts"][key]["second"],
-   )
-
-   for p in passes
-
-   if (
-           p["readouts"][key]["first"]
-           is not None
-   )
+  measurements = [
+   parsed["readouts"][key]
+   for _, parsed in results
+   if parsed["readouts"][key]["first"] is not None
   ]
-
-  if not values:
+  if not measurements:
    continue
 
-  counts = Counter(values)
+  def values(measurement):
+   return measurement["first"], measurement["second"]
 
-  chosen = max(
-   counts,
-   key=lambda v: counts[v]
+  # A guessed tolerance is weaker evidence than an explicitly printed one.
+  explicit = [m for m in measurements if m["source"] != "ocr_assumed"]
+  eligible = explicit or measurements
+  if key == "tip_radius" and data["manufacturer"] == "nanotools":
+   eligible = [m for m in eligible if m["first"] != m["second"]] or eligible
+  counts = Counter(values(m) for m in eligible)
+  preferred = best["readouts"][key]
+  chosen = max(eligible, key=lambda m: (
+   counts[values(m)], values(m) == values(preferred), m["source"] == "ocr",
+  ))
+  data["readouts"][key] = dict(chosen)
+  if len(counts) > 1:
+   data["warnings"].append(f"{key}: OCR passes disagree; verify against photo.")
+  if chosen["source"] == "ocr_assumed":
+   data["warnings"].append(f"{key}: default ±10% tolerance assumed.")
+  if chosen["source"] == "ocr_normalized":
+   data["warnings"].append(f"{key}: OCR symbols normalized; verify against photo.")
+
+ ranked = sorted(results, key=lambda item: score(item[1]), reverse=True)
+ if not data["manufacturer"]:
+  data["manufacturer"] = next(
+   (candidate["manufacturer"] for _, candidate in ranked if candidate["manufacturer"]), ""
   )
+ for _, candidate in ranked:
+  if candidate["manufacturer"] != data["manufacturer"]:
+   continue
+  data["multi_cantilever"] |= candidate["multi_cantilever"]
+  for key in (
+   "manufacturer_info", "tip_coating", "detector_coating",
+   "particle_diameter_um", "particle_tolerance_percent", "particle_material",
+  ):
+   if data.get(key) in ("", None) and candidate.get(key) not in ("", None):
+    data[key] = candidate[key]
+  current_info = data["manufacturer_info"]
+  candidate_info = candidate["manufacturer_info"]
+  if current_info and candidate_info.startswith(current_info):
+   data["manufacturer_info"] = candidate_info
 
-  supporting = [
+ if data["multi_cantilever"]:
+  data["warnings"].append("Multiple cantilevers detected; review the separate values on the label.")
+ if any(
+  candidate["manufacturer"] == data["manufacturer"]
+  and candidate["manufacturer_info"]
+  and not data["manufacturer_info"].startswith(candidate["manufacturer_info"])
+  for _, candidate in results
+ ):
+  data["warnings"].append("OCR passes disagree on the model or serial number; verify against photo.")
 
-   p["readouts"][key]
-
-   for p in passes
-
-   if (
-       p["readouts"][key]["first"],
-       p["readouts"][key]["second"],
-      )
-      ==
-      chosen
-  ]
-
-  data["readouts"][key] = dict(
-   next(
-    (
-     m
-     for m in supporting
-     if m["source"] == "ocr"
-    ),
-    supporting[0],
-   )
-  )
-
- # --------------------------------------------------
- # Metadata
- # --------------------------------------------------
-
- data["ocr_text"] = texts[
-  passes.index(best)
- ]
-
- data["ocr_passes"] = texts
-
+ data["ocr_text"] = best_text
+ data["ocr_passes"] = [text for text, _ in results]
  data["rotation_clockwise"] = angle
 
  # --------------------------------------------------
