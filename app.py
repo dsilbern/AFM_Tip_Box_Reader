@@ -3,9 +3,11 @@ AFM Box Reader (PySide6)
 Next-generation GUI prototype
 """
 
+import re
 import sys
 from pathlib import Path
 from shutil import which
+from subprocess import TimeoutExpired
 
 from PIL import Image
 from PySide6.QtCore import QProcess, Qt, Signal
@@ -33,6 +35,7 @@ from PySide6.QtWidgets import (
     QComboBox,
 )
 
+from brother_label import DEFAULT_TEMPLATE, create_label
 from core import (
     FIELDS,
     blank,
@@ -313,9 +316,9 @@ class MainWindow(QMainWindow):
             export_action
         )
 
-        toolbar.addAction(
-            export_action
-        )
+        label_action = QAction("Download Label", self)
+        label_action.triggered.connect(self.download_label)
+        toolbar.addAction(label_action)
 
     # ------------------------------------------------------
     # UI
@@ -900,6 +903,37 @@ class MainWindow(QMainWindow):
             self.collect(),
             filename,
         )
+
+    def download_label(self):
+        self.update_tip_class()
+        tip_class = self.tip_class.text()
+        if not tip_class:
+            QMessageBox.warning(self, "Download Label", "A TIP_CLASS is required for the label.")
+            return
+
+        qr_pdf = DEFAULT_TEMPLATE.with_name("barcodes (1).pdf")
+
+        filename = re.sub(r"[^\w.-]", "_", tip_class)
+        output, _ = QFileDialog.getSaveFileName(
+            self, "Save Brother Label", f"{filename}.lbt",
+            "Brother Label (*.lbt)", options=QFileDialog.Option.DontConfirmOverwrite,
+        )
+        if not output:
+            return
+
+        path = Path(output)
+        if not path.suffix:
+            path = path.with_suffix(".lbt")
+
+        try:
+            # The supplied PDF has an identifier printed below the QR symbol.
+            create_label(qr_pdf, tip_class, path, crop=(0, 0, 1, 0.86))
+        except FileExistsError:
+            QMessageBox.warning(self, "Download Label", "Choose a filename that does not already exist.")
+        except (OSError, ValueError, TimeoutExpired) as exc:
+            QMessageBox.warning(self, "Download Label", str(exc))
+        else:
+            self.statusBar().showMessage(f"Label saved to {path}", 8000)
 
     def open_photo(self):
 
