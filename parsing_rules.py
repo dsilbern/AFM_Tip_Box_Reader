@@ -224,6 +224,10 @@ def parse_budgetsensors(
         d["tip_material"] = (
             "Si"
         )
+        d["defaults"] = [
+            field for field in d["defaults"]
+            if field not in ("base_material", "tip_material")
+        ]
 
     #
     # coatings

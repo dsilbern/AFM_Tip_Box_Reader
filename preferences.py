@@ -5,9 +5,27 @@ from pathlib import Path
 import tempfile
 DEFAULTS = {'manufacturer':['nanosensors','nanotools','nanoandmore'],
             'lab':['Hs30 04.510','Hs30 04.511','Hs30 04.512'], 'storage_compartment':[]}
+
+
+def config_directory():
+    return Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config") / "afm-box-reader"
+
+
+def write_json(path, data):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile("w", dir=path.parent, encoding="utf-8", delete=False) as file:
+        temporary = Path(file.name)
+        try:
+            json.dump(data, file, ensure_ascii=False, indent=2, allow_nan=False)
+            file.close()
+            os.replace(temporary, path)
+        finally:
+            temporary.unlink(missing_ok=True)
+
+
 class Preferences:
     def __init__(self,path=None):
-        self.path=Path(path) if path else Path(os.environ.get('XDG_CONFIG_HOME',str(Path.home()/'.config')))/'afm-box-reader'/'choices.json'
+        self.path=Path(path) if path else config_directory() / 'choices.json'
         self.choices={k:list(v) for k,v in DEFAULTS.items()}
         if self.path.exists():
             data=json.loads(self.path.read_text(encoding='utf-8'))
@@ -25,11 +43,7 @@ class Preferences:
         if match:return match
         self.choices[key].append(value)
         try:
-            self.path.parent.mkdir(parents=True,exist_ok=True)
-            with tempfile.NamedTemporaryFile('w',dir=self.path.parent,encoding='utf-8',delete=False) as f:
-                tmp=Path(f.name);json.dump(self.choices,f,ensure_ascii=False,indent=2)
-            try:os.replace(tmp,self.path)
-            finally:tmp.unlink(missing_ok=True)
+            write_json(self.path, self.choices)
         except Exception:
             self.choices[key]=old
             raise

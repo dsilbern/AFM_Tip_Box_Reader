@@ -3,6 +3,7 @@ AFM Box Reader (PySide6)
 Next-generation GUI prototype
 """
 
+import math
 import re
 import sys
 from pathlib import Path
@@ -45,6 +46,7 @@ from core import (
 )
 
 from preferences import DEFAULTS, Preferences
+from remembered_boxes import MODEL_FIELDS, remember_model, supplement_ocr
 
 from tip_class import (
     generate_tip_class,
@@ -67,6 +69,24 @@ def format_readout(readout):
     if readout["kind"] == "range" or readout["source"] == "ocr_assumed":
         return f"{(first + second) / 2:.12g} ± {abs(second - first) / 2:.12g}"
     return f"{first:.12g} ± {second:.12g}"
+
+
+def read_manual_readout(text, readout, label):
+    if text == format_readout(readout):
+        return readout
+    values = re.split(r"\s*(?:±|\+/-)\s*", text) if text else []
+    try:
+        numbers = [float(value.replace(",", ".")) for value in values]
+        if len(numbers) > 2 or any(not math.isfinite(n) or n < 0 for n in numbers):
+            raise ValueError
+        first, second = (numbers + [None, None])[:2]
+        if first is not None and second is not None and readout["kind"] == "range":
+            if second > first or not math.isfinite(first + second):
+                raise ValueError
+            first, second = first - second, first + second
+    except ValueError:
+        raise ValueError(f"{label}: enter a non-negative number or a value ± tolerance.") from None
+    return dict(readout, first=first, second=second, source="manual" if text else "missing", evidence="")
 
 
 # ==========================================================
@@ -336,6 +356,7 @@ class MainWindow(QMainWindow):
 
         self.image = None
         self.ocr_result = None
+        self.remembered_styles = {}
         self.data = blank()
         self.openbis_client = None
         self.openbis_uses_token = False
@@ -355,6 +376,10 @@ class MainWindow(QMainWindow):
 
         self.build_toolbar()
         self.build_ui()
+        for field in (*MODEL_FIELDS, *FIELDS):
+            widget = self.model_field_widget(field)
+            changed = widget.currentTextChanged if isinstance(widget, QComboBox) else widget.textChanged
+            changed.connect(lambda _text, widget=widget: self.clear_remembered_style(widget))
 
     @staticmethod
     def editable_choice(values):
@@ -430,6 +455,9 @@ class MainWindow(QMainWindow):
         toolbar.addAction(
             ocr_action
         )
+
+        remember_action = toolbar.addAction("Remember")
+        remember_action.triggered.connect(self.remember_box)
 
         self.export_action = QAction(
             "Export",
@@ -1047,9 +1075,61 @@ class MainWindow(QMainWindow):
             self.particle_material.text().strip()
         )
 
+        d["readouts"] = {
+            field: read_manual_readout(
+                getattr(self, field).text().strip(), readout, FIELDS[field][0]
+            )
+            for field, readout in self.data["readouts"].items()
+        }
+        for field, widget in (
+            ("particle_diameter_um", self.particle_diameter),
+            ("particle_tolerance_percent", self.particle_tolerance),
+        ):
+            if d["tip_shape"] != "COLLOIDAL":
+                d[field] = None
+                continue
+            text = widget.text().strip().replace(",", ".")
+            value = float(text) if text else None
+            if value is not None and (not math.isfinite(value) or value < 0):
+                raise ValueError("Particle dimensions require finite, non-negative values.")
+            d[field] = value
+
         d.update(self.inventory_choices())
 
         return d
+
+    def remember_box(self):
+        if self.ocr_result is None:
+            QMessageBox.information(self, "Remember", "Run OCR on the current photo first.")
+            return
+        try:
+            model = remember_model(self.collect())
+        except (OSError, ValueError) as exc:
+            QMessageBox.warning(self, "Remember", str(exc))
+        else:
+            self.statusBar().showMessage(f"Remembered model {model}.", 8000)
+
+    def model_field_widget(self, field):
+        return getattr(self, {
+            "particle_diameter_um": "particle_diameter",
+            "particle_tolerance_percent": "particle_tolerance",
+        }.get(field, field))
+
+    def clear_remembered_style(self, widget):
+        previous = self.remembered_styles.pop(widget, None)
+        if previous is not None:
+            style, tooltip = previous
+            widget.setStyleSheet(style)
+            widget.setToolTip(tooltip)
+
+    def mark_remembered_fields(self, fields):
+        for widget in list(self.remembered_styles):
+            self.clear_remembered_style(widget)
+        for field in fields:
+            widget = self.model_field_widget(field)
+            self.remembered_styles[widget] = (widget.styleSheet(), widget.toolTip())
+            widget.setStyleSheet(widget.styleSheet() + "\nQLineEdit, QComboBox { color: #d32f2f; }")
+            widget.setToolTip("Filled from a remembered box model. Verify against the current box.")
 
     def inventory_choices(self):
         return {
@@ -1191,6 +1271,7 @@ class MainWindow(QMainWindow):
         self.set_photo(image)
 
     def set_photo(self, image):
+        self.ocr_result = None
         preview = QImage(
             image.tobytes(), image.width, image.height, image.width * 3,
             QImage.Format.Format_RGB888,
@@ -1253,6 +1334,11 @@ class MainWindow(QMainWindow):
             result.update({
                 key: value for key, value in self.inventory_choices().items() if value
             })
+            try:
+                remembered = supplement_ocr(result)
+            except (OSError, ValueError) as exc:
+                remembered = set()
+                result["warnings"].append(f"Could not load remembered box models: {exc}")
 
             self.ocr_result = result
             self.data = result
@@ -1260,6 +1346,7 @@ class MainWindow(QMainWindow):
             self.fill_from_data(
                 result
             )
+            self.mark_remembered_fields(remembered)
 
             self.ocr_text.setPlainText(
                 result["ocr_text"]
@@ -1267,10 +1354,14 @@ class MainWindow(QMainWindow):
 
             message = QMessageBox(self)
             message.setWindowTitle("OCR")
-            if result["warnings"]:
+            if result["warnings"] or remembered:
                 message.setIcon(QMessageBox.Icon.Warning)
-                message.setText("OCR completed. Review the flagged values against the photo.")
-                message.setDetailedText("\n".join(result["warnings"]))
+                if remembered:
+                    message.setText("OCR completed. Values filled from a remembered model are shown in red.")
+                else:
+                    message.setText("OCR completed. Review the flagged values against the photo.")
+                if result["warnings"]:
+                    message.setDetailedText("\n".join(result["warnings"]))
             else:
                 message.setIcon(QMessageBox.Icon.Information)
                 message.setText("OCR completed.")
