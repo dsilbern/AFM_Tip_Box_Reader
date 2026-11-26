@@ -141,10 +141,24 @@ def render_label(template, tip_class, modules):
 
 def create_label(qr_pdf, tip_class, output, *, template=DEFAULT_TEMPLATE, page=1, crop=None):
     """Write a new .lbt file using a manually supplied QR PDF and TIP_CLASS."""
+    return write_label(output, tip_class, read_qr_pdf(qr_pdf, page, crop), template)
+
+
+def create_openbis_label(perm_id, tip_class, output, *, template=DEFAULT_TEMPLATE):
+    """Write a Brother label with a QR code containing the openBIS permId."""
+    import qrcode
+
+    qr = qrcode.QRCode(box_size=1, border=0)
+    qr.add_data(perm_id)
+    modules = qr.make_image().convert("L")
+    return write_label(output, tip_class, modules, template)
+
+
+def write_label(output, tip_class, modules, template):
     template, output = Path(template), Path(output)
     if output.suffix.lower() != ".lbt" or output.resolve() == template.resolve():
         raise ValueError("Choose a new .lbt output path.")
-    label = render_label(template.read_bytes(), tip_class, read_qr_pdf(qr_pdf, page, crop))
+    label = render_label(template.read_bytes(), tip_class, modules)
     with output.open("xb") as file:
         file.write(label)
     return output

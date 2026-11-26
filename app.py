@@ -7,14 +7,15 @@ import re
 import sys
 from pathlib import Path
 from shutil import which
-from subprocess import TimeoutExpired
+from tempfile import TemporaryDirectory
 
 from PIL import Image
-from PySide6.QtCore import QProcess, Qt, Signal
+from PySide6.QtCore import QProcess, QThread, Qt, Signal
 from PySide6.QtGui import QAction, QImage, QPixmap
 from PySide6.QtWidgets import (
     QApplication,
     QDialog,
+    QDialogButtonBox,
     QFileDialog,
     QFormLayout,
     QGroupBox,
@@ -35,13 +36,12 @@ from PySide6.QtWidgets import (
     QComboBox,
 )
 
-from brother_label import DEFAULT_TEMPLATE, create_label
+from brother_label import DEFAULT_TEMPLATE, create_openbis_label
 from core import (
     FIELDS,
     blank,
     load_image,
     recognize,
-    export,
 )
 
 from preferences import DEFAULTS, Preferences
@@ -204,6 +204,130 @@ class CameraDialog(QDialog):
         return Image.frombytes("RGB", (self.WIDTH, self.HEIGHT), self.frame)
 
 
+class OpenbisLoginDialog(QDialog):
+    def __init__(self, parent):
+        super().__init__(parent)
+        self.setWindowTitle("Sign in to openBIS")
+
+        self.method = QComboBox()
+        self.method.addItems(["Username and password", "Personal access token"])
+        self.username = QLineEdit()
+        self.secret = QLineEdit()
+        self.secret.setEchoMode(QLineEdit.EchoMode.Password)
+        self.secret_label = QLabel("Password")
+        self.buttons = QDialogButtonBox(
+            QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel
+        )
+        self.buttons.button(QDialogButtonBox.StandardButton.Ok).setText("Sign in")
+        self.buttons.accepted.connect(self.accept)
+        self.buttons.rejected.connect(self.reject)
+
+        form = QFormLayout(self)
+        form.addRow("Server", QLabel("main.datastore.bam.de"))
+        form.addRow("Sign-in method", self.method)
+        form.addRow("Username", self.username)
+        form.addRow(self.secret_label, self.secret)
+        form.addRow(self.buttons)
+        self.form = form
+
+        self.method.currentIndexChanged.connect(self.change_method)
+        self.username.textChanged.connect(self.validate_fields)
+        self.secret.textChanged.connect(self.validate_fields)
+        self.validate_fields()
+
+    def change_method(self, index):
+        self.form.setRowVisible(self.username, index == 0)
+        self.secret_label.setText("Password" if index == 0 else "Token")
+        self.secret.clear()
+        self.validate_fields()
+
+    def validate_fields(self):
+        if self.method.currentIndex() == 0:
+            valid = bool(self.username.text().strip() and self.secret.text())
+        else:
+            valid = bool(self.secret.text().strip())
+        self.buttons.button(QDialogButtonBox.StandardButton.Ok).setEnabled(valid)
+
+
+class OpenbisSessionTask(QThread):
+    def __init__(self, parent, *, username=None, secret="", client=None):
+        super().__init__(parent)
+        self.username = username
+        self.secret = secret
+        self.client = client
+        self.error = None
+
+    def run(self):
+        if self.client is not None:
+            try:
+                self.client.logout()
+            except Exception:
+                self.error = "Could not close the session on the openBIS server."
+            finally:
+                self.client = None
+            return
+
+        try:
+            from pybis import Openbis
+
+            client = Openbis("https://main.datastore.bam.de", verify_certificates=True)
+            if self.username is None:
+                client.set_token(self.secret.strip(), save_token=False)
+            else:
+                client.login(self.username, self.secret, save_token=False)
+            self.client = client
+        except ImportError:
+            self.error = "Install pybis in the Python environment used to start the app."
+        except Exception:
+            self.error = "Sign-in failed. Check your credentials and access to the BAM network."
+        finally:
+            self.secret = ""
+
+
+OPENBIS_TEST_COLLECTION = "/6.2_EQUIPMENT/AFM_PROBES/AFM_PROBES_NON_PRIPORITARY"
+
+
+class OpenbisExportTask(QThread):
+    def __init__(self, parent, client, tip_class, output):
+        super().__init__(parent)
+        self.client = client
+        self.tip_class = tip_class
+        self.output = output
+        self.perm_id = None
+        self.error = None
+
+    def run(self):
+        try:
+            import qrcode  # Check the label dependency before creating the object.
+
+            if self.output.exists() or self.output.is_symlink():
+                raise FileExistsError(f"Label already exists: {self.output}")
+            DEFAULT_TEMPLATE.read_bytes()
+            with TemporaryDirectory(dir=self.output.parent) as staging:
+                try:
+                    sample = self.client.new_object(
+                        type="SAMPLE",
+                        space="6.2_EQUIPMENT",
+                        experiment=OPENBIS_TEST_COLLECTION,
+                        props={"$name": self.tip_class, "bam_oe": "OE_6.2"},
+                    )
+                    sample.save()
+                    self.perm_id = str(sample.permId)
+                except Exception as exc:
+                    secret = getattr(self.client, "token", None)
+                    detail = str(exc)
+                    if isinstance(secret, str) and secret:
+                        detail = detail.replace(secret, "[redacted]")
+                    self.error = f"openBIS export failed: {detail}"
+                    return
+                label = create_openbis_label(self.perm_id, self.tip_class, Path(staging) / "label.lbt")
+                self.output.hardlink_to(label)
+        except (ImportError, OSError, ValueError) as exc:
+            self.error = str(exc)
+        finally:
+            self.client = None
+
+
 class MainWindow(QMainWindow):
 
     def __init__(self):
@@ -213,6 +337,10 @@ class MainWindow(QMainWindow):
         self.image = None
         self.ocr_result = None
         self.data = blank()
+        self.openbis_client = None
+        self.openbis_uses_token = False
+        self.openbis_task = None
+        self.close_after_openbis_task = False
         try:
             self.preferences = Preferences()
         except (OSError, ValueError, AttributeError) as exc:
@@ -303,22 +431,84 @@ class MainWindow(QMainWindow):
             ocr_action
         )
 
-        export_action = QAction(
+        self.export_action = QAction(
             "Export",
             self
         )
 
-        export_action.triggered.connect(
+        self.export_action.triggered.connect(
             self.export_record
         )
 
         toolbar.addAction(
-            export_action
+            self.export_action
         )
 
         label_action = QAction("Download Label", self)
         label_action.triggered.connect(self.download_label)
         toolbar.addAction(label_action)
+
+        toolbar.addSeparator()
+        self.openbis_action = toolbar.addAction("openBIS Sign In…")
+        self.openbis_action.triggered.connect(self.toggle_openbis_session)
+
+    def toggle_openbis_session(self):
+        if self.openbis_client is not None:
+            self.disconnect_openbis()
+            return
+
+        dialog = OpenbisLoginDialog(self)
+        if dialog.exec() == QDialog.DialogCode.Accepted:
+            self.openbis_uses_token = dialog.method.currentIndex() == 1
+            username = None if self.openbis_uses_token else dialog.username.text().strip()
+            task = OpenbisSessionTask(self, username=username, secret=dialog.secret.text())
+            self.start_openbis_task(task, "Signing in to openBIS…")
+        dialog.secret.clear()
+        dialog.deleteLater()
+
+    def disconnect_openbis(self):
+        client = self.openbis_client
+        self.openbis_client = None
+        if self.openbis_uses_token:
+            self.openbis_action.setText("openBIS Sign In…")
+            self.statusBar().showMessage("Disconnected from openBIS.")
+            return
+        self.start_openbis_task(OpenbisSessionTask(self, client=client), "Signing out of openBIS…")
+
+    def start_openbis_task(self, task, message):
+        self.openbis_task = task
+        self.openbis_action.setEnabled(False)
+        self.statusBar().showMessage(message)
+        task.finished.connect(self.finish_openbis_task)
+        task.start()
+
+    def finish_openbis_task(self):
+        task = self.openbis_task
+        self.openbis_task = None
+        self.openbis_client = task.client
+        task.deleteLater()
+        connected = self.openbis_client is not None
+        self.openbis_action.setText("openBIS Disconnect" if connected else "openBIS Sign In…")
+        self.openbis_action.setEnabled(True)
+        if task.error:
+            self.statusBar().showMessage(task.error)
+            if not self.close_after_openbis_task:
+                QMessageBox.warning(self, "openBIS", task.error)
+        else:
+            self.statusBar().showMessage(
+                "Signed in to openBIS." if connected else "Disconnected from openBIS."
+            )
+        if self.close_after_openbis_task:
+            self.close()
+
+    def closeEvent(self, event):
+        if self.openbis_task is None and self.openbis_client is not None:
+            self.disconnect_openbis()
+        if self.openbis_task is not None:
+            self.close_after_openbis_task = True
+            event.ignore()
+            return
+        super().closeEvent(event)
 
     # ------------------------------------------------------
     # UI
@@ -885,52 +1075,96 @@ class MainWindow(QMainWindow):
             self.tip_class.clear()
 
     def export_record(self):
-
-        if not self.data:
+        if self.openbis_task is not None:
             return
-
-        filename, _ = QFileDialog.getSaveFileName(
-            self,
-            "Export",
-            "",
-            "JSON (*.json)"
-        )
-
-        if not filename:
+        if self.openbis_client is None:
+            QMessageBox.information(self, "Export", "Sign in to openBIS before exporting.")
             return
-
-        export(
-            self.collect(),
-            filename,
-        )
-
-    def download_label(self):
-        self.update_tip_class()
-        tip_class = self.tip_class.text()
+        if self.premounted_type.currentText() in {"NANO_TA", "NANO_IR"}:
+            QMessageBox.warning(self, "Export", "This test export only supports Non-Proprietary boxes.")
+            return
+        tip_class = self.label_tip_class()
         if not tip_class:
-            QMessageBox.warning(self, "Download Label", "A TIP_CLASS is required for the label.")
             return
+        output = self.choose_label_path(tip_class, "Export SAMPLE to openBIS and Save Label")
+        if output is None:
+            return
+        task = OpenbisExportTask(self, self.openbis_client, tip_class, output)
+        self.openbis_task = task
+        self.openbis_action.setEnabled(False)
+        self.export_action.setEnabled(False)
+        self.statusBar().showMessage("Creating SAMPLE in openBIS and generating label…")
+        task.finished.connect(self.finish_openbis_export)
+        task.start()
 
-        qr_pdf = DEFAULT_TEMPLATE.with_name("barcodes (1).pdf")
+    def finish_openbis_export(self):
+        task = self.openbis_task
+        self.openbis_task = None
+        self.openbis_action.setEnabled(True)
+        self.export_action.setEnabled(True)
+        if task.error:
+            message = task.error
+            if task.perm_id:
+                message = (
+                    f"openBIS object created (permId: {task.perm_id}).\n"
+                    f"Label could not be saved: {task.error}\n"
+                    "Use Download Label with this permId to save it again."
+                )
+            self.statusBar().showMessage(message)
+            self.close_after_openbis_task = False
+            QMessageBox.warning(self, "Export", message)
+        else:
+            self.statusBar().showMessage(
+                f"openBIS object {task.perm_id} created. Label saved to {task.output}"
+            )
+        task.deleteLater()
+        if self.close_after_openbis_task:
+            self.close()
 
+    def label_tip_class(self):
+        self.update_tip_class()
+        tip_class = self.tip_class.text().strip()
+        if not tip_class or not tip_class.isprintable():
+            QMessageBox.warning(self, "Brother Label", "A printable TIP_CLASS is required for the label.")
+            return None
+        return tip_class
+
+    def choose_label_path(self, tip_class, caption):
         filename = re.sub(r"[^\w.-]", "_", tip_class)
         output, _ = QFileDialog.getSaveFileName(
-            self, "Save Brother Label", f"{filename}.lbt",
+            self, caption, f"{filename}.lbt",
             "Brother Label (*.lbt)", options=QFileDialog.Option.DontConfirmOverwrite,
         )
         if not output:
-            return
-
+            return None
         path = Path(output)
         if not path.suffix:
             path = path.with_suffix(".lbt")
+        if path.suffix.lower() != ".lbt" or path.resolve() == DEFAULT_TEMPLATE.resolve():
+            QMessageBox.warning(self, "Brother Label", "Choose a new .lbt output path.")
+            return None
+        if path.exists() or path.is_symlink():
+            QMessageBox.warning(self, "Brother Label", "Choose a filename that does not already exist.")
+            return None
+        return path
 
+    def download_label(self):
+        tip_class = self.label_tip_class()
+        if not tip_class:
+            return
+        perm_id, accepted = QInputDialog.getText(self, "Download Label", "openBIS permId")
+        if not accepted:
+            return
+        perm_id = perm_id.strip()
+        if not re.fullmatch(r"[0-9]+-[0-9]+", perm_id):
+            QMessageBox.warning(self, "Download Label", "Enter an openBIS object permId.")
+            return
+        path = self.choose_label_path(tip_class, "Save Brother Label")
+        if path is None:
+            return
         try:
-            # The supplied PDF has an identifier printed below the QR symbol.
-            create_label(qr_pdf, tip_class, path, crop=(0, 0, 1, 0.86))
-        except FileExistsError:
-            QMessageBox.warning(self, "Download Label", "Choose a filename that does not already exist.")
-        except (OSError, ValueError, TimeoutExpired) as exc:
+            create_openbis_label(perm_id, tip_class, path)
+        except (ImportError, OSError, ValueError) as exc:
             QMessageBox.warning(self, "Download Label", str(exc))
         else:
             self.statusBar().showMessage(f"Label saved to {path}", 8000)
